@@ -1,0 +1,170 @@
+# 2.1
+
+TCP produces a continuous stream of bytes, no internal boundaries. interpreting this 
+byte stream is the job of the application protocol. splitting a byte stream into 
+messages is trickier tahn you might think. 
+
+## data serialization
+
+the message you send via a netowrk can be high level objects like stings, structs,
+lits however computer networks only know 0s and 1s so you need a mapping between
+objects and bytes. 
+
+objects -> bytes = serialization
+bytes -> objects = de-serialization
+
+## concurrent programming
+
+with a protocol specification you can easily build the client application. but the
+server side is more complicated becuase it deals with multiple connections. dealing
+with many concurrent connections is difficult (the C10K problem).
+
+the modern software solution is event based concurrency with event loops which drive
+modern scalable software like NGINX, Redis, Golang etc.
+
+
+# 2.2
+
+## layers of protocols
+
+network protocols are divided into layers. a lower layer can contain a higher layer
+as payloud, and the higher layer adds new functions.
+
+e.g. ethernet contains IP, IP contains UDP, UDP or TCP contains application protocols
+you can also divide the layers by functions.
+
+## (IP)
+
+the layer of small discrete messages. when you download a large file, the hardware
+cannot possibly store the whole data forwarding, it can only handle smaller units
+(IP packets). that's why the lowest layer is packet-based. the ability to assemble
+packets into application data is provided by a higher layer, e.g. TCP/UDP
+
+## (Port Number)
+
+the layer of multiplexing. multiple apps can share the same network on a single
+computer. how does the computer know which packet belongs to which app? this is
+called demultiplexing. the next layer of IP (UDP or TCP) adds a 16-bit port number
+to distinguish different apps. each app must claim an unused local port number
+before it can send or receive data. the computer uses the 4-tuple to identify
+a "flow" of information: ( src_ip, src_port, dst_ip, dst_port )
+
+## (TCP)
+
+the layer of reliable and ordered bytes. small messages are usually not what you
+want. the file transfer use case requires arbitrarily large data. worse, the network
+is unreliable, IP packets can be dropped, reordered. TCP provides a layer of reliable
+and ordered bytes on top of IP packets, it handles retransmission, reordering
+automatically.
+
+## TCP/IP Model
+
+higher    TCP                   Reliable & ordered bytes
+|
+|         Port in TCP/UDP       Multiplex to programs
+|
+lower     IP                    Small, discrete messages
+
+Application -> Transport layer (TCP/UDP) -> IP layer -> Link Layer (below IP)
+
+## Relevant?
+
+typical applications do not interact with the IP layer becuase multiplexing is a
+a universal need. the only thing we care about from the IP layer is the source
+and destination address.
+
+ethernet is below IP, its also packet-based but uses a different type of address
+(MAC). MAC addresses are used by hardware that does not care IP, such as some
+network switches. we do not care about this layer, it may not even exist in VPNs.
+
+the layer above IP are what we care about. applications use TCP or UDP either directly
+by rolling their own protocol or indirectly by using an implementation of a well-known
+protocol. we'll do the former, like the original Redis.
+
+both TCP and UDP are contained by IP. IP contains other protocols like SCTP.
+but in modern systems basically everything is built on top of TCP or UDP.
+focus for this project: IP, port, TCP/UDP.
+
+## Request-response
+
+redis, HTTP/1.1 and most RPC protocols are request-response protocols. each request
+message is paired with a response message. if the messages are not both reliable and
+ordered, there will be troubles pairing a response with a request. most
+request-response protocols are based on TCP (DNS is an exception)
+
+## Packet vs. stream
+
+TCP provides a byte stream, but typical apps expect messages, few apps use the byte
+stream without interpreting it. we need to add a message layer to TCP, or add
+reliability and order to UDP. the former is far easier, so most apps use TCP
+either by using a well-known protocol on top of TCP or by rolling their own protocol.
+
+TCP and UDP are not only functionally different, their semantics are incompatible.
+TCP or UDP is the first thing to decide for network applications.
+
+
+# 2.3
+
+## socket?
+
+a socket is a handle to refer to a connection or something else. the API for
+networking is called the socket API, which is similar on different operating
+systems. the name "socket" has nothing to do with physical sockets on a wall lol.
+
+a handle is an opaque interger (like a twitter handle referring to a twitter user).
+the socket() method allocates and returns a socket fd (handle) which is used
+later to actually create connections. a handle must be closed when you're done
+to free the associated resources on the OS side. this is the only thing in
+common between different types of handles.
+
+## listening socket & connection socket
+
+listening tells the OS that an app is ready to accept TCP connections from a given
+port. The OS then returns a socket handle for apps to refer to that port. from the
+listening socket, apps can retrieve (accept) incoming TCP connections which is also
+represented as a socket handle. so there are 2 types of handles:
+listening socket & connection socket.
+
+creating a listening socket requries at least 3 API calls:
+1. obtain a socket handle via socket()
+2. set the listening IP: port via bind()
+3. create the listening socket via listen()
+
+then use the accept() API to wait for incoming TCP connections
+
+## connect from a client
+
+a connection socket is created from the client side with 2 API calls:
+1. obtain a socket handle via socket()
+2. create a connection socket via connect()
+
+## list of socket primitives
+
+- listening TCP socket
+    - bind() & listen()
+    - accept()
+    - close()
+
+- using a TCP socket
+    - read()
+    - write()
+    - close()
+
+- create a TCP connection: connect()
+
+## endian-ness
+
+there are two ways to store integers in memory.
+1. little endian: the least significant byte comes first
+2. big endian: called network byte order the most significnat byte comes first
+
+the difference is the order of bytes. reversing the byte order is called "byte swap".
+in the past, there are CPUs of both endians a protocol or data format must choose
+one of the orders. the software should convert between the CPU endian and the format
+endian. in 2025+ only little endian CPUs are reelvant. if a format uses big endian
+a byte swap is needed.
+
+unit32_t htonl(unit32_t hostlong); 
+htonl() reads "Host to Network Long" host means the CPU endian. Network means big
+endian. Long actually means uint32_t not the long type. on little endian CPUs its
+a byte swap. on big endian CPUs it does nothing.
