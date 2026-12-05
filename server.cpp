@@ -97,6 +97,21 @@ request back. k_max_msg raised to 32MB (out of the stack)
 
 - buf_consume erases from the front of a vector = O(n) remove
 - rebuilding poll_args every iteration = O(connections), epoll/kqueue fixes this
+
+------------------- event loop improved --------------------------------
+pipelining: client sends many requests before reading any responses
+one read() can bring in several requests so loop try_one_request()
+no complete request is left. only consume the bytes of the request
+waiting for n bytes works
+
+in request-reponse the socket is almost always writable right after
+a request arrives, so call handle_write() immediately instead of
+waiting a whole poll() round. saves on syscall per response.
+
+better buffer. vector erase from front moves all remaining data = O(n)
+per consume, O(n^2) with many pipelined requests. replaced with buffer
+
+buffer_begin --- data_begin --- data_end --- buffer_end
 */
 
 #include <sys/socket.h>
@@ -143,25 +158,84 @@ static void fd_set_nonblock(int fd) {
     }
 }
 
+// byte buffer where consuming from the front is O(1)
+struct Buffer {
+    uint8_t *buffer_begin = nullptr;
+    uint8_t *buffer_end = nullptr;
+    uint8_t *data_begin = nullptr;
+    uint8_t *data_end = nullptr;
+
+    Buffer() = default;
+    ~Buffer() { free(buffer_begin); }
+    Buffer(const Buffer &) = delete;
+    Buffer &operator=(const Buffer &) = delete;
+};
+
+// how many bytes of valid data
+static size_t buf_size(const Buffer *buf) {
+    return (size_t)(buf->data_end - buf->data_begin);
+}
+
+// pointer to the first valid byte
+static uint8_t *buf_data(Buffer *buf) {
+    return buf->data_begin;
+}
+
+// add to back
+static void buf_append(Buffer *buf, const uint8_t *data, size_t len) {
+    if (len == 0) {
+        return;
+    }
+    size_t free_back = (size_t)(buf->buffer_end - buf->data_end);
+    if (len > free_back) {
+        size_t size = buf_size(buf);
+        size_t cap = (size_t)(buf->buffer_end - buf->buffer_begin);
+        if (size + len <= cap / 2) {
+            // slide data to the front
+            memmove(buf->buffer_begin, buf->data_begin, size);
+        } else {
+            // grow to at least double to make space
+            size_t new_cap = cap * 2;
+            if (new_cap < size + len) {
+                new_cap = size + len;
+            }
+            uint8_t *mem = (uint8_t *)malloc(new_cap);
+            if (!mem) {
+                die("malloc()");
+            }
+            if (size > 0) {
+                memcpy(mem, buf->data_begin, size);
+            }
+            free(buf->buffer_begin);
+            buf->buffer_begin = mem;
+            buf->buffer_end = mem + new_cap;
+        }
+        buf->data_begin = buf->buffer_begin;
+        buf->data_end = buf->buffer_begin + size;
+    }
+    memcpy(buf->data_end, data, len);
+    buf->data_end += len;
+}
+
+// remove from the front
+static void buf_consume(Buffer *buf, size_t n) {
+    assert(n <= buf_size(buf));
+    buf->data_begin += n;
+    if (buf->data_begin == buf->data_end) {
+        buf->data_begin = buf->buffer_begin;
+        buf->data_end = buf->buffer_begin;
+    }
+}
+
 // per client notepad for tracking
 struct Conn {
     int fd = -1;
     bool want_read = false;                                        // ask poll() when ther is data
     bool want_write = false;                                       // ask poll() when it can right
     bool want_close = false;                                       // say, destroy connection
-    std::vector<uint8_t> incoming;                                 // recieved, not yet processed
-    std::vector<uint8_t> outgoing;                                 // response, not yet sent
+    Buffer incoming;
+    Buffer outgoing;                                               // response, not yet sent
 };
-
-// add to back
-static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len) {
-    buf.insert(buf.end(), data, data + len);
-}
-
-// remove from the front
-static void buf_consume(std::vector<uint8_t> &buf, size_t n) {
-    buf.erase(buf.begin(), buf.begin() + n);
-}
 
 // listening socket is ready: accept the new clinet
 static Conn *handle_accept(int fd) {
@@ -175,7 +249,7 @@ static Conn *handle_accept(int fd) {
 
     // s_addr is big endian so first octet sits in the lowest byte
     uint32_t ip = client_addr.sin_addr.s_addr;
-    fprintf(stderr, "new client form %u.%u.%u.%u:%u\n",
+    fprintf(stderr, "new client from %u.%u.%u.%u:%u\n",
         ip & 255, (ip >> 8) & 255, (ip >> 16) & 255, ip >> 24,
         ntohs(client_addr.sin_port));
     
@@ -189,36 +263,36 @@ static Conn *handle_accept(int fd) {
 
 // process request if a complete on is in the buffer
 static bool try_one_request(Conn *conn) {
-    if (conn->incoming.size() < 4) {
+    if (buf_size(&conn->incoming) < 4) {
         return false;
     }
     uint32_t len = 0;
-    memcpy(&len, conn->incoming.data(), 4);
+    memcpy(&len, buf_data(&conn->incoming), 4);
     if (len > k_max_msg) {
         msg("too long");
         conn->want_close = true;
         return false;
     }
-    if (4 + len > conn->incoming.size()) {
+    if (4 + len > buf_size(&conn->incoming)) {
         return false;                                               // body not here yet
     }
-    const uint8_t *request = &conn->incoming[4];
+    const uint8_t *request = buf_data(&conn->incoming) + 4;
 
     printf("client says: len:%u data:%.*s\n",
         len, (int)(len < 100 ? len : 100), (const char *)request);
 
     // echo the request back with the same framing
-    buf_append(conn->outgoing, (const uint8_t *)&len, 4);
-    buf_append(conn->outgoing, request, len);
+    buf_append(&conn->outgoing, (const uint8_t *)&len, 4);
+    buf_append(&conn->outgoing, request, len);
 
-    buf_consume(conn->incoming, 4 + len);                           // done with this request
+    buf_consume(&conn->incoming, 4 + len);                           // done with this request
     return true;
 }
 
 // socket is writable: send as much of outgoing as the kernel will take
 static void handle_write(Conn *conn) {
-    assert(conn->outgoing.size() > 0);
-    ssize_t rv = write(conn->fd, conn->outgoing.data(), conn->outgoing.size());
+    assert(buf_size(&conn->outgoing) > 0);
+    ssize_t rv = write(conn->fd, buf_data(&conn->outgoing), buf_size(&conn->outgoing));
     if (rv < 0 && errno == EAGAIN) {
         return;                                     // not actually ready
     }
@@ -228,9 +302,9 @@ static void handle_write(Conn *conn) {
         return;
     }
 
-    buf_consume(conn->outgoing, (size_t)rv);        // drop what was sent
+    buf_consume(&conn->outgoing, (size_t)rv);        // drop what was sent
 
-    if (conn->outgoing.size() == 0) {               // all sent, back to reading
+    if (buf_size(&conn->outgoing) == 0) {               // all sent, back to reading
         conn->want_read = true;
         conn->want_write = false;
     }
@@ -249,19 +323,21 @@ static void handle_read(Conn *conn) {
         return;
     }
     if (rv == 0) {                                                                 // client hung up
-        msg(conn->incoming.size() == 0 ? "client closed" : "unexpected EOF");
+        msg(buf_size(&conn->incoming) == 0 ? "client closed" : "unexpected EOF");
         conn->want_close = true;
         return;
     }
 
-    buf_append(conn->incoming, buf, (size_t)rv);
+    buf_append(&conn->incoming, buf, (size_t)rv);
 
     // process every complete request
     while (try_one_request(conn)) {}
 
-    if (conn->outgoing.size() > 0) {                                              // switch to writing
+    if (buf_size(&conn->outgoing)  > 0) {                                              // switch to writing
         conn->want_read = false;
         conn->want_write = true;
+        // optimistic write
+        return handle_write(conn);
     }
 }
 
