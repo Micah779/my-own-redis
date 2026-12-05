@@ -112,6 +112,15 @@ better buffer. vector erase from front moves all remaining data = O(n)
 per consume, O(n^2) with many pipelined requests. replaced with buffer
 
 buffer_begin --- data_begin --- data_end --- buffer_end
+
+------------------- key-value server --------------------------------
+server now stores data instead of echoing it back. commands: get, set, del
+
+request body:     [nstr][len][str1][len][str2]...[len][strn]
+response body:    [status][data]   status: 0 OK, 1 ERR, 2 NX
+
+no delimeters becuase htey could show up in the message (data)
+length-prefix every string instead of the delimeter
 */
 
 #include <sys/socket.h>
@@ -126,9 +135,21 @@ buffer_begin --- data_begin --- data_end --- buffer_end
 #include <fcntl.h>
 #include <poll.h>
 #include <vector>
+#include <string>
+#include <map>
 
 // largest message body we accept
 const size_t k_max_msg = 32 << 20;
+
+// largest amount of strings in one message
+const size_t k_max_args = 200 * 1000;
+
+// response status codes
+enum {
+    RES_OK = 0,
+    RES_ERR = 1,
+    RES_NX = 2,
+};
 
 static void msg(const char *m) { fprintf(stderr, "%s\n", m); }
 
@@ -222,6 +243,7 @@ static void buf_consume(Buffer *buf, size_t n) {
     assert(n <= buf_size(buf));
     buf->data_begin += n;
     if (buf->data_begin == buf->data_end) {
+        // reset to the front so allocation is free again
         buf->data_begin = buf->buffer_begin;
         buf->data_end = buf->buffer_begin;
     }
@@ -261,6 +283,89 @@ static Conn *handle_accept(int fd) {
     return conn;
 }
 
+// read 4 byte little endian integer and move forward
+static bool read_u32(const uint8_t *&cur, const uint8_t *end, uint32_t &out) {
+    if ((size_t)(end - cur) < 4) {
+        return false;
+    }
+    memcpy(&out, cur, 4);
+    cur += 4;
+    return true;
+}
+
+// read n bytes as a string and advance the cursor
+static bool read_str(const uint8_t *&cur, const uint8_t *end, size_t n, std::string &out) {
+    if ((size_t)(end - cur) < n) {
+        return false;
+    }
+    out.assign(cur, cur + n);
+    cur += n;
+    return true;
+}
+
+// request body
+static int32_t parse_req(const uint8_t *data, size_t size, std::vector<std::string> &out) {
+    const uint8_t *end = data + size;
+    uint32_t nstr = 0;
+    if (!read_u32(data, end, nstr)) {
+        return -1;
+    }
+    if (nstr > k_max_args) {
+        return -1;                                          // safety limit
+    }
+    while (out.size() < nstr) {
+        uint32_t len = 0;
+        if (!read_u32(data, end, len)) {
+            return -1;
+        }
+        out.push_back(std::string());
+        if (!read_str(data, end, len, out.back())) {
+            return -1;
+        }
+    }
+    if (data != end) {
+        return -1;                                         // trailing garbage
+    }
+    return 0;
+}
+
+// response
+struct Response {
+    uint32_t status = RES_OK;
+    std::vector<uint8_t> data;
+};
+
+// placeholder key:value store
+static std::map<std::string, std::string> g_data;
+
+// frame the response [4 byte len][4 byte status][data]
+static void do_request(std::vector<std::string> &cmd, Response &out) {
+    if (cmd.size() == 2 && cmd[0] == "get") {
+        auto it = g_data.find(cmd[1]);
+        if (it == g_data.end()) {
+            out.status = RES_NX;                            // not found
+            return;
+        }
+        const std::string &val = it->second;
+        out.data.assign(val.begin(), val.end());
+    } else if (cmd.size() == 3 && cmd[0] == "set") {
+        g_data[cmd[1]].swap(cmd[2]);                        // move the value in, no copy
+    } else if (cmd.size() == 2 && cmd[0] == "del") {
+        g_data.erase(cmd[1]);
+    } else {
+        out.status = RES_ERR;                               // unrecognized command
+    }
+}
+
+// process one request if a complete one is in the buffer
+// returns false if we need to wait for more data (not error)
+static void make_response(const Response &resp, Buffer *out) {
+    uint32_t resp_len = 4 + (uint32_t)resp.data.size();
+    buf_append(out, (const uint8_t *)&resp_len, 4);
+    buf_append(out, (const uint8_t *)&resp.status, 4);
+    buf_append(out, resp.data.data(), resp.data.size());
+}
+
 // process request if a complete on is in the buffer
 static bool try_one_request(Conn *conn) {
     if (buf_size(&conn->incoming) < 4) {
@@ -278,14 +383,22 @@ static bool try_one_request(Conn *conn) {
     }
     const uint8_t *request = buf_data(&conn->incoming) + 4;
 
-    printf("client says: len:%u data:%.*s\n",
-        len, (int)(len < 100 ? len : 100), (const char *)request);
+    // 1. parse the request into a list of strings
+    std::vector<std::string> cmd;
+    if (parse_req(request, len, cmd) < 0) {
+        msg("bad request");
+        conn->want_close = true;
+        return false;
+    }
 
-    // echo the request back with the same framing
-    buf_append(&conn->outgoing, (const uint8_t *)&len, 4);
-    buf_append(&conn->outgoing, request, len);
+    // 2. run it
+    Response resp;
+    do_request(cmd, resp);
 
-    buf_consume(&conn->incoming, 4 + len);                           // done with this request
+    // 3. frame response into outgoing buffer
+    make_response(resp, &conn->outgoing);
+
+    buf_consume(&conn->incoming, 4 + len);
     return true;
 }
 

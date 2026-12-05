@@ -1,14 +1,20 @@
 /*
 TCP client which will write something, read back from the server, then close conn
 
-------------------- client phase 2 --------------------------------
+------------------- client --------------------------------
 every message is [4-byte length][body].
 
-------------------- client phase 3 event loop --------------------------------
+------------------- event loop --------------------------------
 pipelining test: send ALL requests first, then read all responses
 includes a 32MB message to force many partial reads/writes on the server
 buffers moved to std::vector (heap)
 blocking read_full/write_all are fine here, client talks to one server
+
+------------------- key-value --------------------------------
+command comes from the command line: ./client set k v
+request body:       [nstr][len][str1][len][str2]...
+response body:      [status][data]  0 OK, 1 ERR, 2 NX
+one command per run, prints "[status] data"
 */
 
 #include <sys/socket.h>
@@ -67,22 +73,33 @@ static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t le
     buf.insert(buf.end(), data, data + len);
 }
 
+static void buf_append_u32(std::vector<uint8_t> &buf, uint32_t v) {
+    buf_append(buf, (const uint8_t *)&v, 4);
+}
+
 // send one framed request
-static int32_t send_req(int fd, const uint8_t *text, size_t len) {
+static int32_t send_req(int fd, const std::vector<std::string> &cmd) {
+    size_t len = 4;
+    for (const std::string &s : cmd) {
+        len += 4 + s.size();
+    }
     if (len > k_max_msg) {
         return -1;
     }
+
     std::vector<uint8_t> wbuf;
-    uint32_t len32 = (uint32_t)len;
-    buf_append(wbuf, (const uint8_t *)&len32, 4);
-    buf_append(wbuf, text, len);
+    buf_append_u32(wbuf, (uint32_t)len);
+    buf_append_u32(wbuf, (uint32_t)cmd.size());
+    for (const std::string &s : cmd) {
+        buf_append_u32(wbuf, (uint32_t)s.size());
+        buf_append(wbuf, (const uint8_t *)s.data(), s.size());
+    }
     return write_all(fd, wbuf.data(), wbuf.size());
 }
 
 // read and print one framed response
 static int32_t read_res(int fd) {
-    std::vector<uint8_t> rbuf;
-    rbuf.resize(4);
+    std::vector<uint8_t> rbuf(4);
 
     // header
     errno = 0;
@@ -106,12 +123,19 @@ static int32_t read_res(int fd) {
         return err;
     }
 
-    // print at most 100 characters so 32Mb doesnt show in terminal
-    printf("len:%u data:%.*s\n", len, (int)(len < 100 ? len : 100), (const char *)&rbuf[4]);
+    if (len < 4) {
+        msg("bad response");
+        return -1;
+    }
+
+    uint32_t status = 0;
+    memcpy(&status, &rbuf[4], 4);
+
+    printf("server says: [%u] %.*s\n", status, (int)(len - 4), (const char *)&rbuf[8]);
     return 0;
 }
 
-int main() {
+int main(int argc, char **argv) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { die("socket()"); }
     
@@ -121,28 +145,13 @@ int main() {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);       // 127.0.0.1
     if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr))) { die("connect()"); }
 
-    std::vector<std::string> query_list = {
-        "hello1", "hello2", "hello3",
-        std::string(k_max_msg, 'z'),
-        "hello5",
-    };
-
-    // send everything
-    bool ok = true;
-    for (const std::string &s : query_list) {
-        if (send_req(fd, (const uint8_t *)s.data(), s.size())) {
-            ok = false;
-            break;
-        }
+    std::vector<std::string> cmd;
+    for (int i = 1; i < argc; ++i) {
+        cmd.push_back(argv[i]);
     }
 
-    // read responses
-    if (ok) {
-        for (size_t i = 0; i < query_list.size(); ++i) {
-            if (read_res(fd)) {
-                break;
-            }
-        }
+    if (send_req(fd, cmd) == 0) {
+        read_res(fd);
     }
 
     close(fd);
