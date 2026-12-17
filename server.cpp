@@ -391,6 +391,8 @@ static void handle_read(Conn *conn) {
     if (buf_size(&conn->outgoing)  > 0) {                                              // switch to writing
         conn->want_read = false;
         conn->want_write = true;
+        // optimistic write
+        return handle_write(conn);
     }
 }
 
