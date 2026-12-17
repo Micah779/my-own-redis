@@ -21,7 +21,7 @@ clang++ -std=c++17 -O2 client.cpp -o client
 
 ## Performance
 
-Measured on an Apple M1 (8 GB), macOS. One client with one request in flight does about 55k ops/s, p50 18 µs. At 100 clients and the same depth, about 214k ops/s, p50 0.45 ms. With pipeline depth 16, 100 clients reach about 500k ops/s, p50 2.9 ms. Against the vector-buffer baseline, both changes together are about +13% throughput and 20–25% lower p99 when many clients each have one request in flight. About 3× behind real Redis under deep pipelining on the same machine (different load clients; see caveats). Full table: [bench/RESULTS.md](bench/RESULTS.md).
+Measured on an Apple M1 (8 GB), macOS. One client with one request in flight does about 52k ops/s, p50 19 µs. At 100 clients and the same depth, about 182k ops/s, p50 0.50 ms. With pipeline depth 16, 100 clients reach about 467k ops/s on the write-only build, p50 3.1 ms. The optimistic write is the throughput gain: about +19% at 10 clients and +11–12% at 50–100 clients, depth 1. The O(1) buffer alone stays within about 1% of the vector baseline at these sizes. About 3–4× behind real Redis under deep pipelining on the same machine (different load clients; see caveats). Full table and commit hashes: [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Roadmap
 Custom hashtable with progressive rehashing, less allocation per request, RESP protocol support, timer engine.

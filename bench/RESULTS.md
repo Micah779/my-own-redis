@@ -14,57 +14,117 @@ Load generator: bench/loadgen.cpp, method in bench/SPEC.md.
 10,000 keys, 32-byte values, 90% GET / 10% SET, 1M ops per run,
 median of 3 trials, fresh server per trial.
 
-## Optimized vs baseline
+The tables below are one interleaved session, built only from these commits.
+`bench/run_interleaved.sh` checks the four sources, then rotates which build
+starts each trial. The laptop was on battery.
 
-Baseline = same server with a `std::vector` buffer (O(n) front erase)
-and no optimistic write. Branch: baseline-vector.
+| Build | Branch | Commit |
+|---|---|---|
+| baseline, vector buffer, no optimistic write | baseline-vector | `ca89a8e7bfe5e5266513bda85c15b27c0b1d1547` |
+| buffer only | ablation-buffer-only | `f1644bbfbaa481cf29cf58d04ff6e1e091f1be47` |
+| optimistic write only | ablation-optwrite-only | `1b9b7c0cab9fc2190fac577941150f548b6c6c32` |
+| both | bench | `44f925025c459a1abcbbe006a6829dc15be057f3` |
 
-The optimized binary contains both changes. These runs do not separate them.
+Session 1 is in `bench/archive-session1/`. Do not compare those CSVs to each
+other as an ablation. The interleaved run from before these commits is in
+`bench/archive-session2/`.
 
-| clients | depth | ops/s base | ops/s opt | Δ ops/s | p50 base (µs) | p50 opt (µs) | p99 base (µs) | p99 opt (µs) | Δ p99 |
-|---|---|---|---|---|---|---|---|---|---|
-| 1 | 1 | 57,350 | 54,735 | -4.6% | 17.2 | 18.2 | 35.9 | 29.5 | -17.9% |
-| 10 | 1 | 177,242 | 200,237 | +13.0% | 47.2 | 42.1 | 119.8 | 95.5 | -20.3% |
-| 50 | 1 | 191,450 | 214,517 | +12.0% | 228.4 | 211.2 | 551.7 | 434.6 | -21.2% |
-| 100 | 1 | 189,212 | 214,246 | +13.2% | 482.8 | 452.2 | 1052.3 | 792.8 | -24.7% |
-| 1 | 16 | 313,259 | 323,975 | +3.4% | 47.5 | 47.6 | 100.0 | 79.2 | -20.8% |
-| 10 | 16 | 453,846 | 443,186 | -2.3% | 252.6 | 360.2 | 2018.8 | 755.0 | -62.6% |
-| 50 | 16 | 476,315 | 512,998 | +7.7% | 1525.3 | 1429.6 | 7470.4 | 10607.4 | +42.0% |
-| 100 | 16 | 472,523 | 499,573 | +5.7% | 3138.8 | 2942.1 | 9048.9 | 12075.1 | +33.4% |
+## Why the first ablation did not add up
+
+`baseline-vector` at 8fb94ce still had the optimistic write. The commit message
+says that call was removed; `return handle_write(conn)` in `handle_read` was
+still there. `ablation-optwrite-only` was that same commit, so the archived
+`results_optwrite_only.csv` is a later run of the same program as
+`results_baseline.csv`. The ~0% gap was the same binary twice. `ca89a8e` is
+the commit that actually removes the write, and `1b9b7c0` puts only that
+call back.
+
+`ablation-buffer-only` is the O(1) buffer with that write removed. Compared
+with the archive "baseline", it was the only build without the write, which
+is why it looked 13–18% slower. That is not "the buffer hurts."
+
+A repeat of the old binary (vector buffer, write still present), just before
+this session, at 10 clients and depth 1:
+
+```
+10,1,1000000,176538.80,46.375,140.125,232.709
+```
+
+Session 1's median for that same program was 177,242 ops/s. The machine had
+not fallen to the 145k the buffer-only run printed. That 145k matches the
+no-write builds in the table below.
+
+## Same-session ablation
+
+Median of 3 trials. Δ is versus the true baseline: `std::vector` buffer,
+no optimistic write.
+
+| clients | depth | base ops/s | buffer only | write only | both | buffer Δ | write Δ | both Δ |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | 48,604 | 48,312 | 51,640 | 51,545 | -0.6% | +6.2% | +6.1% |
+| 10 | 1 | 139,350 | 139,879 | 165,734 | 167,116 | +0.4% | +18.9% | +19.9% |
+| 50 | 1 | 163,184 | 165,691 | 182,974 | 179,367 | +1.5% | +12.1% | +9.9% |
+| 100 | 1 | 158,813 | 159,802 | 176,254 | 181,731 | +0.6% | +11.0% | +14.4% |
+| 1 | 16 | 287,234 | 291,580 | 292,944 | 294,698 | +1.5% | +2.0% | +2.6% |
+| 10 | 16 | 422,120 | 421,487 | 445,209 | 456,342 | -0.1% | +5.5% | +8.1% |
+| 50 | 16 | 429,366 | 435,509 | 473,063 | 469,629 | +1.4% | +10.2% | +9.4% |
+| 100 | 16 | 420,508 | 420,551 | 467,287 | 418,896 | +0.0% | +11.1% | -0.4% |
 
 ## Validation
 
-One client at depth 1 checks the clock. Baseline p50 is 17.2 µs, and 1,000,000 / 17.2 µs ≈ 58k ops/s, next to the measured 57k.
+One client at depth 1 checks the clock. Baseline p50 is 19.8 µs, and
+1,000,000 / 19.8 µs ≈ 51k ops/s, next to the measured 49k.
 
-In a closed loop, average latency is about requests in flight divided by throughput. Requests in flight are clients × depth. Once the server is busy, that prediction sits next to p50:
+In a closed loop, average latency is about requests in flight divided by
+throughput. Requests in flight are clients × depth. Depth 1 uses the build
+with both changes. Depth 16 uses write-only, because the both-changes median
+at 100 clients is one slow pair of trials (see below).
 
 | Config | In flight | Throughput | Predicted | p50 |
 |---|---|---|---|---|
-| 100 clients, depth 1 | 100 | 214k/s | 0.47 ms | 0.45 ms |
-| 50 clients, depth 16 | 800 | 513k/s | 1.56 ms | 1.43 ms |
-| 100 clients, depth 16 | 1,600 | 500k/s | 3.2 ms | 2.9 ms |
+| 100 clients, depth 1 | 100 | 182k/s | 0.55 ms | 0.50 ms |
+| 50 clients, depth 16 | 800 | 473k/s | 1.69 ms | 1.52 ms |
+| 100 clients, depth 16 | 1,600 | 467k/s | 3.42 ms | 3.05 ms |
 
-The load generator's timestamps agree with the wall-clock rate. Past saturation, the median is mostly queueing: it tracks how many requests are waiting. That is why p50 goes from 18 µs to about 3 ms while the work inside one request stays the same.
+Past saturation, the median is mostly queueing. That is why p50 goes from
+about 19 µs to about 3 ms while the work inside one request stays the same.
 
 ## Interpretation
 
-Both optimizations landed in one build, so a row cannot be assigned to the buffer or the optimistic write. The notes below are hypotheses. Two more binaries, one change each, are what would turn them into measurements.
+The optimistic write is the throughput change, and it reproduces from the
+committed source. At depth 1, write-only is +6% at 1 client, +19% at 10,
++12% at 50, and +11% at 100. The run before these commits, same binaries
+built from a working tree, was +22% / +8% / +10% at 10 / 50 / 100 clients.
+Absolute ops/s for those cells moved by about 1–5%. Each response otherwise
+waits for another `poll()`, and this loop rebuilds the fd list every time.
+The gain is largest at 10 clients, where the server is not yet at the
+~160k depth-1 ceiling. At 50 and 100 clients the thread is full and the
+gain settles near 11–12%.
 
-The effects that repeat across all three trials:
+The O(1) buffer alone does not move throughput. Every depth-1 row is within
+about 1%, and depth 16 is the same. At these sizes a request is a few dozen
+bytes. Depth 1 holds one request, then the buffer is empty. The vector
+erase of that is lost next to the syscalls.
 
-- Depth 1, 10–100 clients: throughput is 12–13% higher (about 177–191k ops/s vs 200–214k) and p99 drops 20–25%. This is consistent with the optimistic write. Every response is its own trip around the loop, and the loop rebuilds the `poll()` set each time, so skipping a round costs more as the fd list grows. A front-erase of one small request is an unlikely source of that gap. Throughput also flattens between 50 and 100 clients on both builds. More clients add wait, which is the same queueing as in the table above.
-- 1 client, depth 16: throughput +3.4%, p50 flat, p99 down 21% (100 µs to 79 µs). One `read()` already carries the pipeline, so `poll()` is amortized. A likely cause is the front-erase: each consume on the baseline memmoves whatever of the batch is left. That is not separated from the optimistic write yet.
-- 10 clients, depth 16: throughput is a tie (−2.3%) and p99 falls 63% (2.0 ms to 0.76 ms). p50 gets worse (253 µs to 360 µs). Every optimized p50 (351–369 µs) is above every baseline p50 (244–253 µs).
-- 50 and 100 clients, depth 16: throughput is up 6–8% and p50 is slightly better, but p99 is worse by 33–42% (7.5 ms to 10.6 ms at 50 clients, 9.0 ms to 12.1 ms at 100). Every optimized p99 is worse than every baseline p99.
+Both changes together track write-only, except one cell. At 100 clients and
+depth 16 the both-changes median is 419k (−0.4%) because two trials were
+415k and 419k and the third was 476k. Write-only at that same config is
+459–470k against a baseline of 418–423k, a clean +11%. The median of the
+pair is not evidence that the buffer removes the write's gain.
 
-The tail regression is a hypothesis, and the batching story has a wrinkle. Both builds already process every complete request in `while (try_one_request)` before returning to `poll()`. The difference on that path is whether `write()` runs in the same pass or on the next poll round. Writing immediately may hold the thread on the connection that just woke up and leave the others waiting, which would fit the higher p50 at 10×16 and the higher p99 at 50×16 and 100×16. The buffer change is in the same binary, so the regression could be the write, the consume, or the combination. An ablation is what narrows it.
+Depth 16 still shows the write, about +2% at 1 client and +6–11% with more
+clients. One `read()` already carries the pipeline, so the `poll()` that
+the write skips is a smaller fraction than at depth 1, until the fd list
+gets long.
 
-One client at depth 1 is noise. Optimized trials span 53–61k ops/s and baseline trials 56–57k. The median is 4.6% slower and p50 is about 1 µs worse; p99 is better (36 µs to 30 µs). The trials overlap.
+Depth-16 p99 is not a result. It swings by milliseconds inside one build.
+The medians do not separate cleanly.
 
 ## Limitations
 
 - Load generator and server share one machine and compete for CPU.
-- The M1 has 4 performance cores and 4 efficiency cores, and macOS does not pin threads. The server thread can land on an efficiency core while the load generator's threads compete for the same 8 cores. That alone can move p99. It fits the spread at depth 16: optimized p99 at 50 clients ranged 7.9–11.8 ms across the three trials. Redis on this machine printed the same kind of stall ("Event loop cycle off-CPU (starvation)").
-- Server CPU was not sampled. On a 100-client, depth-16 run the server has to sit near one full core for those rows to be a server limit. Well below that, the load generator is the bottleneck and the depth-16 numbers describe the client.
+- The M1 has 4 performance cores and 4 efficiency cores, and macOS does not pin threads. The server thread can land on an efficiency core while the load generator's threads compete for the same 8 cores. That can move p99 on its own.
+- Server CPU was not sampled. On a 100-client, depth-16 run the server has to sit near one full core for those rows to be a server limit. Well below that, the load generator is the bottleneck.
+- This session ran on battery. Absolute ops/s sit below the archived session. The repeat of the old binary at 177k, and the interleaving, are what make the deltas usable.
 - Closed-loop clients understate tail latency under overload (coordinated omission).
 - macOS uses poll(); results on Linux with epoll would differ.
