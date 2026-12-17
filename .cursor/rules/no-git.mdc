@@ -1,0 +1,6 @@
+---
+alwaysApply: true
+---
+Never run git commmit, git push, git checkout, or any command that changes git state.
+Never edit server.cpp or client.cpp unless I explicitly ask in that message.
+Explain every change you make so I can review the diff.

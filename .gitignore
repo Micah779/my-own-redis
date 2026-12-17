@@ -2,3 +2,5 @@ server
 client
 *.o
 .DS_Store
+bench/loadgen
+server_baseline
