@@ -1,0 +1,6 @@
+Session 2: all four builds interleaved in one session.
+The baseline here was an uncommitted binary (vector buffer, optimistic
+write removed); baseline-vector did not match it at the time.
+Superseded by the top-level results_*.csv, which were rebuilt from
+committed source (baseline-vector ca89a8e, ablation-optwrite-only 1b9b7c0)
+and reproduced these findings within ~1-5%.

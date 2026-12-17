@@ -1,0 +1,11 @@
+Session 1 CSVs, copied before the interleaved re-run.
+
+baseline-vector (8fb94ce) still has the optimistic write. The commit message
+says it was removed; the return handle_write(conn) in handle_read was not.
+ablation-optwrite-only is that same commit, so results_optwrite_only.csv is
+a later run of the same program as results_baseline.csv.
+
+results_buffer_only.csv is ablation-buffer-only (f1644bb): the O(1) buffer
+with that write removed. It is not the vector baseline plus the new buffer.
+
+results_optimized.csv is bench: O(1) buffer and the optimistic write.
