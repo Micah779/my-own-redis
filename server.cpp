@@ -179,74 +179,16 @@ static void fd_set_nonblock(int fd) {
     }
 }
 
-// byte buffer where consuming from the front is O(1)
-struct Buffer {
-    uint8_t *buffer_begin = nullptr;
-    uint8_t *buffer_end = nullptr;
-    uint8_t *data_begin = nullptr;
-    uint8_t *data_end = nullptr;
+// baseline: plain vector buffer, erase from the front is O(n)
+using Buffer = std::vector<uint8_t>;
 
-    Buffer() = default;
-    ~Buffer() { free(buffer_begin); }
-    Buffer(const Buffer &) = delete;
-    Buffer &operator=(const Buffer &) = delete;
-};
-
-// how many bytes of valid data
-static size_t buf_size(const Buffer *buf) {
-    return (size_t)(buf->data_end - buf->data_begin);
-}
-
-// pointer to the first valid byte
-static uint8_t *buf_data(Buffer *buf) {
-    return buf->data_begin;
-}
-
-// add to back
+static size_t buf_size(const Buffer *buf) { return buf->size(); }
+static uint8_t *buf_data(Buffer *buf) { return buf->data(); }
 static void buf_append(Buffer *buf, const uint8_t *data, size_t len) {
-    if (len == 0) {
-        return;
-    }
-    size_t free_back = (size_t)(buf->buffer_end - buf->data_end);
-    if (len > free_back) {
-        size_t size = buf_size(buf);
-        size_t cap = (size_t)(buf->buffer_end - buf->buffer_begin);
-        if (size + len <= cap / 2) {
-            // slide data to the front
-            memmove(buf->buffer_begin, buf->data_begin, size);
-        } else {
-            // grow to at least double to make space
-            size_t new_cap = cap * 2;
-            if (new_cap < size + len) {
-                new_cap = size + len;
-            }
-            uint8_t *mem = (uint8_t *)malloc(new_cap);
-            if (!mem) {
-                die("malloc()");
-            }
-            if (size > 0) {
-                memcpy(mem, buf->data_begin, size);
-            }
-            free(buf->buffer_begin);
-            buf->buffer_begin = mem;
-            buf->buffer_end = mem + new_cap;
-        }
-        buf->data_begin = buf->buffer_begin;
-        buf->data_end = buf->buffer_begin + size;
-    }
-    memcpy(buf->data_end, data, len);
-    buf->data_end += len;
+    buf->insert(buf->end(), data, data + len);
 }
-
-// remove from the front
 static void buf_consume(Buffer *buf, size_t n) {
-    assert(n <= buf_size(buf));
-    buf->data_begin += n;
-    if (buf->data_begin == buf->data_end) {
-        // reset to the front so allocation is free again
-        buf->data_begin = buf->buffer_begin;
-        buf->data_end = buf->buffer_begin;
-    }
+    buf->erase(buf->begin(), buf->begin() + n);
 }
 
 // per client notepad for tracking
