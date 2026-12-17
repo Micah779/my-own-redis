@@ -4,3 +4,5 @@ client
 .DS_Store
 bench/loadgen
 server_baseline
+server_buffer_only
+server_optwrite_only
